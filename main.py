@@ -1,22 +1,34 @@
-"""Crack 128 Big Numbers: fastest Python factorer.
+#!/usr/bin/env python3
+"""Fastest Python factorer for up to 128 big integers.
 
-Reads N then N integers (2 .. 2**62 - 1) and prints, for each one,
-its prime factors in non-decreasing order, space separated.
+Input is a count followed by that many integers, each from
+2 up to 2**62 - 1. For every value the program prints one
+line holding its prime factors in non-decreasing order,
+separated by spaces. The whole design is about CPU time:
+cheap tests run first, and expensive machinery only ever
+touches numbers that genuinely need it.
 
-Strategy, cheapest test first:
-  1. One gcd against the product of all primes below 1000 strips
-     every small factor without a Python-level trial-division loop
-     over numbers that have none.
-  2. Deterministic Miller-Rabin for 64-bit inputs (the seven-base
-     set that is exact below 2**64) recognises primes with the
-     C-implemented three-argument pow, so a large prime costs a
-     handful of modular exponentiations and nothing else.
-  3. Brent's variant of Pollard's rho splits what is left.  The
-     differences are multiplied into one accumulator and a single
-     gcd is taken per batch of 64 steps, which keeps the inner
-     loop down to roughly two modular multiplications per step.
-Results are cached per distinct input value, because a case may
-repeat a number.
+The pipeline, in order:
+
+1. Small factors come off in bulk. One gcd against the
+   product of every prime below 1000 tells us in a single
+   C call whether a number has any small factor at all;
+   numbers without one never pay for trial division.
+2. Large primes are recognised, not searched for.
+   Miller-Rabin with the seven bases that are exact below
+   2**64 decides primality through the C-implemented
+   three-argument pow, so a prime near the top of the
+   range costs a few modular exponentiations and stops.
+3. Whatever composite remains is split by Brent's variant
+   of Pollard's rho. Differences accumulate into one
+   product, reduced modulo n every eight unrolled steps,
+   and a single gcd is taken per batch of 64 steps, which
+   keeps the hot loop near two modular multiplications
+   per step. Perfect squares shortcut through isqrt.
+
+Results are memoised per distinct input value, because a
+case is allowed to repeat a number, and factoring the same
+semiprime twice would be pure waste.
 """
 
 import os
@@ -24,201 +36,209 @@ import sys
 from math import gcd, isqrt
 
 
-def _small_primes(limit=1000):
-    """Sieve of Eratosthenes; returns every prime below ``limit``."""
-    sieve = bytearray(b"\x01") * limit
-    sieve[0:2] = b"\x00\x00"
-    for i in range(2, isqrt(limit) + 1):
-        if sieve[i]:
-            step = i
-            start = i * i
-            sieve[start:limit:step] = b"\x00" * ((limit - 1 - start) // step + 1)
-    return [i for i in range(limit) if sieve[i]]
+def primes_below(limit=1000):
+    """Every prime under ``limit``, by the sieve of Eratosthenes."""
+    alive = bytearray(b"\x01") * limit
+    alive[0:2] = b"\x00\x00"
+    for candidate in range(2, isqrt(limit) + 1):
+        if alive[candidate]:
+            first = candidate * candidate
+            span = (limit - 1 - first) // candidate + 1
+            alive[first:limit:candidate] = b"\x00" * span
+    return [value for value in range(limit) if alive[value]]
 
 
-_SMALL = _small_primes()
-# Product of the small primes: gcd(n, _SMALL_PRODUCT) reveals in one
-# C call whether n has any prime factor below 1000 at all.
-_SMALL_PRODUCT = 1
-for _p in _SMALL:
-    _SMALL_PRODUCT *= _p
+SMALL_PRIMES = primes_below()
 
-# Bases that make Miller-Rabin deterministic for every n < 2**64.
-_MR_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+# The primorial of the small primes. gcd(n, SMALL_PRODUCT)
+# exceeds 1 exactly when n owns a prime factor below 1000.
+SMALL_PRODUCT = 1
+for _prime in SMALL_PRIMES:
+    SMALL_PRODUCT *= _prime
+
+# Witnesses that make Miller-Rabin deterministic below 2**64.
+WITNESSES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+FIRST_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 
 
-def is_prime(n):
-    """Exact primality test for n < 2**64."""
+def looks_prime(n):
+    """Exact primality verdict for every n below 2**64."""
     if n < 2:
         return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if n % p == 0:
-            return n == p
-    d = n - 1
-    s = 0
-    while d % 2 == 0:
-        d //= 2
-        s += 1
-    for a in _MR_BASES:
-        a %= n
-        if a == 0:
+    for prime in FIRST_PRIMES:
+        if n % prime == 0:
+            return n == prime
+    # Write n - 1 as odd * 2**rounds.
+    odd = n - 1
+    rounds = 0
+    while odd % 2 == 0:
+        odd //= 2
+        rounds += 1
+    for witness in WITNESSES:
+        base = witness % n
+        if base == 0:
             continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
+        value = pow(base, odd, n)
+        if value in (1, n - 1):
             continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1:
+        for _ in range(rounds - 1):
+            value = value * value % n
+            if value == n - 1:
                 break
         else:
             return False
     return True
 
 
-def _rho(n):
-    """Return a non-trivial factor of the composite odd n.
+def rho_factor(n):
+    """One non-trivial factor of the odd composite ``n``.
 
-    Brent's cycle search with batched gcd.  The polynomial constant
-    walks upward from 1 whenever a run collapses onto n itself, so
-    the search is fully deterministic for a given n.  Inside a
-    batch the difference product is reduced modulo n only every
-    eight steps (unrolled), which measurably beats reducing on
-    every step; the batch size of 64 keeps the gcd delay small.
+    Brent's cycle hunt over x -> x*x + c, with the gcd
+    batched: differences pile into one accumulator and a
+    single gcd runs per 64 steps. The accumulator is only
+    reduced modulo n every eight steps, unrolled by hand,
+    because reducing on every step measurably loses. If a
+    whole batch collapses onto n, the batch replays one
+    step at a time to isolate a single factor; if even
+    that fails, c walks upward and the hunt restarts, so
+    the result is deterministic for a given n.
     """
     if n % 2 == 0:
         return 2
     if n % 3 == 0:
         return 3
-    c = 1
+    constant = 1
     while True:
-        y = 2
-        r = 1
-        q = 1
-        g = 1
-        x = ys = 0
-        while g == 1:
-            x = y
-            for _ in range(r):
-                y = (y * y + c) % n
-            k = 0
-            while k < r and g == 1:
-                ys = y
-                take = 64 if 64 < r - k else r - k
-                for _ in range(take >> 3):
-                    y = (y * y + c) % n
-                    q *= x - y
-                    y = (y * y + c) % n
-                    q *= x - y
-                    y = (y * y + c) % n
-                    q *= x - y
-                    y = (y * y + c) % n
-                    q *= x - y
-                    y = (y * y + c) % n
-                    q *= x - y
-                    y = (y * y + c) % n
-                    q *= x - y
-                    y = (y * y + c) % n
-                    q *= x - y
-                    y = (y * y + c) % n
-                    q *= x - y
-                    q %= n
-                for _ in range(take & 7):
-                    y = (y * y + c) % n
-                    q = q * (x - y) % n
-                g = gcd(q, n)
-                k += take
-            r <<= 1
-        if g == n:
-            # The batch swallowed every factor at once; replay it one
-            # step at a time to isolate a single factor.
-            g = 1
-            while g == 1:
-                ys = (ys * ys + c) % n
-                g = gcd(x - ys, n)
-        if g != n:
-            return g
-        c += 1
+        hare = 2
+        window = 1
+        product = 1
+        divisor = 1
+        anchor = replay = 0
+        while divisor == 1:
+            anchor = hare
+            for _ in range(window):
+                hare = (hare * hare + constant) % n
+            done = 0
+            while done < window and divisor == 1:
+                replay = hare
+                batch = min(64, window - done)
+                for _ in range(batch >> 3):
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    hare = (hare * hare + constant) % n
+                    product *= anchor - hare
+                    product %= n
+                for _ in range(batch & 7):
+                    hare = (hare * hare + constant) % n
+                    product = product * (anchor - hare) % n
+                divisor = gcd(product, n)
+                done += batch
+            window <<= 1
+        if divisor == n:
+            divisor = 1
+            while divisor == 1:
+                replay = (replay * replay + constant) % n
+                divisor = gcd(anchor - replay, n)
+        if divisor != n:
+            return divisor
+        constant += 1
 
 
-def _split(n, out):
-    """Append the prime factors of n (unsorted) to ``out``."""
+def collect_factors(n, bucket):
+    """Append every prime factor of ``n`` to ``bucket``, unsorted."""
     if n == 1:
         return
-    if is_prime(n):
-        out.append(n)
+    if looks_prime(n):
+        bucket.append(n)
         return
     root = isqrt(n)
     if root * root == n:
-        _split(root, out)
-        _split(root, out)
+        collect_factors(root, bucket)
+        collect_factors(root, bucket)
         return
-    d = _rho(n)
-    _split(d, out)
-    _split(n // d, out)
+    piece = rho_factor(n)
+    collect_factors(piece, bucket)
+    collect_factors(n // piece, bucket)
 
 
-_cache = {}
+_seen = {}
 
 
-def factor_line(n):
-    """Sorted prime factors of n as one space-separated line."""
-    line = _cache.get(n)
-    if line is not None:
-        return line
+def factorisation_line(n):
+    """Sorted prime factors of ``n`` as one space-separated line."""
+    cached = _seen.get(n)
+    if cached is not None:
+        return cached
+    if n < 2:
+        # Outside the brief's range there is nothing to
+        # factor; answer empty instead of letting the
+        # small-factor peel spin on zero forever.
+        _seen[n] = ""
+        return ""
     factors = []
     rest = n
-    # Strip small factors first; most inputs finish right here.
-    while rest > 1 and gcd(rest, _SMALL_PRODUCT) > 1:
-        for p in _SMALL:
-            if p * p > rest:
+    # Peel small factors first; most inputs finish right here
+    # and never meet Miller-Rabin or rho at all.
+    if rest > 1 and gcd(rest, SMALL_PRODUCT) > 1:
+        for prime in SMALL_PRIMES:
+            if prime * prime > rest:
                 break
-            while rest % p == 0:
-                factors.append(p)
-                rest //= p
-        else:
-            continue
-        break
+            while rest % prime == 0:
+                factors.append(prime)
+                rest //= prime
     if rest > 1:
-        if factors and rest == 1:
-            pass
-        elif is_prime(rest):
+        if looks_prime(rest):
             factors.append(rest)
         else:
-            _split(rest, factors)
+            collect_factors(rest, factors)
     factors.sort()
-    line = " ".join(map(str, factors))
-    _cache[n] = line
+    line = " ".join(str(factor) for factor in factors)
+    _seen[n] = line
     return line
 
 
-def solve(data):
-    """Factor every integer in the input bytes; return output text."""
-    numbers = list(map(int, data.split()))
+def solve(raw):
+    """Factor every integer in the input bytes; return the text."""
+    numbers = [int(token) for token in raw.split()]
     if not numbers:
         return ""
-    count = numbers[0]
-    values = numbers[1:1 + count]
-    # Tolerate a file that simply lists values without the count.
-    if len(values) < count:
+    declared = numbers[0]
+    values = numbers[1:1 + declared]
+    if len(values) < declared:
+        # A file that simply lists values, with no count
+        # header, is factored whole rather than truncated.
         values = numbers
-    return "\n".join(factor_line(v) for v in values)
+    return "\n".join(factorisation_line(value) for value in values)
 
 
 def main():
     input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = []
+    case_names = []
     if os.path.isdir(input_dir):
-        names = sorted(name for name in os.listdir(input_dir)
-                       if name.endswith(".in"))
-    if names:
+        case_names = sorted(
+            name for name in os.listdir(input_dir)
+            if name.endswith(".in"))
+    if case_names:
         os.makedirs(output_dir, exist_ok=True)
-        for name in names:
-            with open(os.path.join(input_dir, name), "rb") as handle:
-                result = solve(handle.read())
-            out_path = os.path.join(output_dir, name[:-3] + ".out")
-            with open(out_path, "w") as handle:
-                handle.write(result + "\n")
+        for name in case_names:
+            with open(os.path.join(input_dir, name), "rb") as source:
+                answer = solve(source.read())
+            target = os.path.join(output_dir, name[:-3] + ".out")
+            with open(target, "w", encoding="utf-8") as sink:
+                sink.write(answer + "\n")
     else:
         sys.stdout.write(solve(sys.stdin.buffer.read()) + "\n")
 
